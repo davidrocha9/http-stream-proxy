@@ -1,11 +1,15 @@
 use crate::proxy::UpstreamManager;
 use crate::state::{AppConfig, AppState};
-use crate::sync::SyncState;
+use crate::sync::{SyncSnapshot, SyncState};
 use bytes::Bytes;
 use dashmap::DashMap;
 use m3u_parser::M3uParser;
-use std::{io::Error, sync::Arc};
-use tokio::sync::{RwLock, broadcast};
+use std::{
+    collections::{HashMap, VecDeque},
+    io::Error,
+    sync::{Arc, atomic::AtomicU64},
+};
+use tokio::sync::{Mutex, RwLock, broadcast};
 use urlencoding::encode;
 
 // Sadly the m3u_parser crate swallows parsing errors completely
@@ -14,12 +18,12 @@ pub async fn load_playlist() -> AppState {
     let config = AppConfig::load().expect("failed to load Config");
     let url = config.clone().upstream_m3u_url;
 
-    // Create sync broadcast channel (capacity 16 is enough for state updates)
-    let (sync_tx, _) = broadcast::channel::<SyncState>(16);
+    // Presence and playback changes share one snapshot stream.
+    let (sync_tx, _) = broadcast::channel::<SyncSnapshot>(32);
 
     let channels: DashMap<String, m3u_parser::Info> = DashMap::new();
     let mut channel_order: Vec<String> = Vec::new();
-    let (sender, _) = broadcast::channel::<Bytes>(config.stream_broadcast_capacity.max(64));
+    let sender = UpstreamManager::channel(config.stream_broadcast_capacity.max(64));
 
     let mut playlist = M3uParser::new(None);
     playlist.parse_m3u(&url, false, false).await;
@@ -34,6 +38,11 @@ pub async fn load_playlist() -> AppState {
         channel_order: Arc::new(channel_order),
         upstream_manager: UpstreamManager::new(sender),
         sync_state: Arc::new(RwLock::new(SyncState::default())),
+        viewers: Arc::new(RwLock::new(HashMap::new())),
+        activity: Arc::new(RwLock::new(VecDeque::new())),
+        sync_revision: Arc::new(AtomicU64::new(0)),
+        sync_mutation_lock: Arc::new(Mutex::new(())),
+        sync_publish_lock: Arc::new(Mutex::new(())),
         sync_tx,
     };
 

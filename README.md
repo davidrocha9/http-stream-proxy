@@ -76,6 +76,12 @@ The proxy is configured at startup (e.g. via a config file or environment variab
 - Upstream M3U URL
 - Listen address / port
 - Optional HTTP client settings (timeouts, headers)
+- Stream buffering via `stream_broadcast_capacity`, `passthrough_chunk_bytes`,
+  `passthrough_partial_flush_ms`, and `transcoded_read_chunk_bytes`. Passthrough
+  chunks default to roughly 32 KiB and are rounded down to a 188-byte MPEG-TS
+  packet multiple. Partial batches flush every 100 ms by default, emitting only
+  complete MPEG-TS packets and retaining an incomplete packet tail until more
+  data arrives; EOF may emit the final remainder.
 
 The proxy does **not** dynamically fetch playlists per request.
 

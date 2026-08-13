@@ -1,9 +1,12 @@
 use crate::error::ProxyError;
 use crate::state::{AppConfig, AppState};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
+use std::future::Future;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::{RwLock, broadcast};
@@ -52,6 +55,67 @@ fn stream_key(url: &str, mode: TranscodeMode) -> String {
     )
 }
 
+const MPEG_TS_PACKET_BYTES: usize = 188;
+const PRODUCER_IDLE_GRACE: Duration = Duration::from_millis(250);
+
+fn aligned_passthrough_chunk_bytes(configured: usize) -> usize {
+    configured.max(MPEG_TS_PACKET_BYTES) / MPEG_TS_PACKET_BYTES * MPEG_TS_PACKET_BYTES
+}
+
+struct PassthroughChunker {
+    buffer: BytesMut,
+    chunk_bytes: usize,
+}
+
+impl PassthroughChunker {
+    fn new(configured_chunk_bytes: usize) -> Self {
+        let chunk_bytes = aligned_passthrough_chunk_bytes(configured_chunk_bytes);
+        Self {
+            buffer: BytesMut::with_capacity(chunk_bytes),
+            chunk_bytes,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> Vec<Bytes> {
+        self.buffer.extend_from_slice(bytes);
+        let mut chunks = Vec::with_capacity(self.buffer.len() / self.chunk_bytes);
+        while self.buffer.len() >= self.chunk_bytes {
+            chunks.push(self.buffer.split_to(self.chunk_bytes).freeze());
+        }
+        chunks
+    }
+
+    fn flush_partial(&mut self) -> Option<Bytes> {
+        let aligned_bytes = self.buffer.len() / MPEG_TS_PACKET_BYTES * MPEG_TS_PACKET_BYTES;
+        (aligned_bytes > 0).then(|| self.buffer.split_to(aligned_bytes).freeze())
+    }
+
+    fn finish(&mut self) -> Option<Bytes> {
+        (!self.buffer.is_empty()).then(|| self.buffer.split().freeze())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct StreamChunk {
+    generation: u64,
+    bytes: Bytes,
+}
+
+struct StreamTask {
+    key: String,
+    prewarm: bool,
+    generation: u64,
+    token: CancellationToken,
+}
+
+fn task_is_current(
+    current_generation: &AtomicU64,
+    generation: u64,
+    token: &CancellationToken,
+) -> bool {
+    !token.is_cancelled() && current_generation.load(Ordering::Acquire) == generation
+}
+
 #[derive(Clone)]
 pub struct UpstreamManager {
     pub stream_url: Arc<RwLock<Option<String>>>,
@@ -62,7 +126,7 @@ pub struct UpstreamManager {
      * By keeping it static, consumers that subscribe to it will change streams
      * seamlessly
      */
-    pub sender: broadcast::Sender<Bytes>,
+    pub(crate) sender: broadcast::Sender<StreamChunk>,
 
     /*
      * we can only have ONE concurrent upstream connection at any time
@@ -82,10 +146,17 @@ pub struct UpstreamManager {
 
     // Active stream identity (URL + transcode mode) to avoid unnecessary restarts.
     stream_key: Arc<RwLock<Option<String>>>,
+
+    // Tags chunks so newly attached receivers can reject bytes from the prior channel.
+    generation: Arc<AtomicU64>,
 }
 
 impl UpstreamManager {
-    pub fn new(sender: broadcast::Sender<Bytes>) -> Self {
+    pub(crate) fn channel(capacity: usize) -> broadcast::Sender<StreamChunk> {
+        broadcast::channel(capacity).0
+    }
+
+    pub(crate) fn new(sender: broadcast::Sender<StreamChunk>) -> Self {
         Self {
             sender,
             stream_url: Arc::new(RwLock::new(None)),
@@ -94,35 +165,89 @@ impl UpstreamManager {
             lock: Arc::new(tokio::sync::Mutex::new(())),
             cancel_token: Arc::new(RwLock::new(CancellationToken::new())),
             stream_key: Arc::new(RwLock::new(None)),
+            generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
-    async fn clear_if_active(&self, key: &str) {
-        let is_active = self.stream_key.read().await.as_deref() == Some(key);
-        if !is_active {
+    // The caller must hold `lock` so a same-key replacement cannot be cleared by
+    // the producer it superseded.
+    async fn clear_if_active(&self, key: &str, generation: u64) {
+        if self.generation.load(Ordering::Acquire) != generation
+            || self.stream_key.read().await.as_deref() != Some(key)
+        {
             return;
         }
 
+        *self.stream_key.write().await = None;
+        *self.stream_url.write().await = None;
+        *self.stream_title.write().await = None;
+    }
+
+    async fn clear_task_if_active(&self, key: &str, generation: u64) {
+        let _guard = self.lock.lock().await;
+        self.clear_if_active(key, generation).await;
+    }
+
+    async fn finish_passthrough_at_eof(
+        &self,
+        key: &str,
+        chunker: &mut PassthroughChunker,
+        generation: u64,
+        sender: &broadcast::Sender<StreamChunk>,
+    ) -> bool {
+        // The caller cancels its token before awaiting this lock, fencing new
+        // same-key attachments. Generation transitions happen under this lock,
+        // making residual publication and active-state clearing one decision.
+        let _guard = self.lock.lock().await;
+        if self.generation.load(Ordering::Acquire) != generation
+            || self.stream_key.read().await.as_deref() != Some(key)
         {
-            let mut stream_key = self.stream_key.write().await;
-            if stream_key.as_deref() == Some(key) {
-                *stream_key = None;
-            }
+            return false;
         }
 
-        {
-            let mut stream_url = self.stream_url.write().await;
-            if stream_url.is_some() {
-                *stream_url = None;
-            }
+        let published = chunker
+            .finish()
+            .is_some_and(|bytes| sender.send(StreamChunk { generation, bytes }).is_ok());
+        self.clear_if_active(key, generation).await;
+        published
+    }
+
+    async fn retire_after_idle_grace<F>(
+        &self,
+        key: &str,
+        generation: u64,
+        token: &CancellationToken,
+        sender: &broadcast::Sender<StreamChunk>,
+        grace: F,
+    ) -> bool
+    where
+        F: Future<Output = ()> + Send,
+    {
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => return true,
+            _ = grace => {}
         }
 
-        {
-            let mut stream_title = self.stream_title.write().await;
-            if stream_title.is_some() {
-                *stream_title = None;
-            }
+        // Commit retirement under the same lock used by `run`. An attachment
+        // subscribing during the grace wins the recheck; one subscribing after
+        // this recheck waits for the inactive state and starts a new producer.
+        let _guard = tokio::select! {
+            biased;
+            _ = token.cancelled() => return true,
+            guard = self.lock.lock() => guard,
+        };
+
+        if !task_is_current(&self.generation, generation, token) {
+            return true;
         }
+        if sender.receiver_count() > 0 {
+            return false;
+        }
+
+        token.cancel();
+        self.clear_if_active(key, generation).await;
+        true
     }
 
     // Cancel any active upstream connection
@@ -137,17 +262,23 @@ impl UpstreamManager {
         url: String,
         prewarm: bool,
         config: AppConfig,
-    ) -> Result<(), ProxyError> {
+    ) -> Result<u64, ProxyError> {
         let _guard = self.lock.lock().await;
         let mode = transcode_mode_for_channel(&config, &title);
         let key = stream_key(&url, mode);
 
-        // Check if we're already streaming this exact source/mode.
-        if self.stream_key.read().await.as_deref() == Some(key.as_str()) {
-            return Ok(());
+        // Check if we're already streaming this exact source/mode. A producer
+        // committed to shutdown cancels its token before clearing active state,
+        // so a new receiver cannot attach to a task that is about to disappear.
+        if self.stream_key.read().await.as_deref() == Some(key.as_str())
+            && !self.cancel_token.read().await.is_cancelled()
+        {
+            return Ok(self.generation.load(Ordering::Acquire));
         }
 
-        // Cancel any existing upstream connection before starting a new one
+        // Advance the generation before cancellation so the old producer is fenced
+        // from publishing any more bytes while the new upstream starts.
+        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.cancel_active().await;
 
         // Create a new cancellation token for this connection
@@ -171,35 +302,40 @@ impl UpstreamManager {
             *stream_title = Some(title.clone());
         }
 
+        let task = StreamTask {
+            key: key.clone(),
+            prewarm,
+            generation,
+            token: task_token,
+        };
         let start_result = if mode.is_enabled() {
-            self.start_transcoded(title, url, key.clone(), prewarm, config, task_token)
-                .await
+            self.start_transcoded(title, url, config, task).await
         } else {
             self.start_passthrough(
                 url,
-                key.clone(),
-                prewarm,
                 config.prewarm_keepalive_secs,
-                task_token,
+                config.passthrough_chunk_bytes,
+                config.passthrough_partial_flush_ms,
+                task,
             )
             .await
         };
 
         if let Err(err) = start_result {
-            self.clear_if_active(&key).await;
+            self.clear_if_active(&key, generation).await;
             return Err(err);
         }
 
-        Ok(())
+        Ok(generation)
     }
 
     async fn start_passthrough(
         &self,
         url: String,
-        key: String,
-        prewarm: bool,
         prewarm_keepalive_secs: u64,
-        task_token: CancellationToken,
+        configured_chunk_bytes: usize,
+        partial_flush_ms: u64,
+        task: StreamTask,
     ) -> Result<(), ProxyError> {
         tracing::info!("Starting passthrough connection to channel at url: {}", url);
         let parsed_url = reqwest::Url::parse(&url).expect("failed to parse stream url");
@@ -216,31 +352,74 @@ impl UpstreamManager {
         let stream = response.bytes_stream();
         let tx_clone = self.sender.clone();
         let upstream_clone = self.clone();
+        let StreamTask {
+            key,
+            prewarm,
+            generation,
+            token: task_token,
+        } = task;
 
         tokio::spawn(async move {
             tokio::pin!(stream);
             let prewarm_deadline = tokio::time::Instant::now()
                 + tokio::time::Duration::from_secs(prewarm_keepalive_secs.max(1));
+            let mut idle_checks = tokio::time::interval(PRODUCER_IDLE_GRACE);
+            idle_checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let partial_flush_interval = Duration::from_millis(partial_flush_ms.max(1));
+            let mut partial_flushes = tokio::time::interval_at(
+                tokio::time::Instant::now() + partial_flush_interval,
+                partial_flush_interval,
+            );
+            partial_flushes.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut chunker = PassthroughChunker::new(configured_chunk_bytes);
 
             loop {
                 tokio::select! {
+                    biased;
                     _ = task_token.cancelled() => {
                         tracing::info!("Passthrough upstream cancelled (channel switch): {}", url);
                         break;
                     }
+                    _ = idle_checks.tick() => {
+                        let keepalive_elapsed = !prewarm || tokio::time::Instant::now() >= prewarm_deadline;
+                        if keepalive_elapsed
+                            && tx_clone.receiver_count() == 0
+                            && upstream_clone
+                                .retire_after_idle_grace(
+                                    &key,
+                                    generation,
+                                    &task_token,
+                                    &tx_clone,
+                                    tokio::time::sleep(PRODUCER_IDLE_GRACE),
+                                )
+                                .await
+                        {
+                            tracing::debug!("No subscribers left for {}, closing passthrough stream", url);
+                            break;
+                        }
+                    }
+                    _ = partial_flushes.tick() => {
+                        if !task_is_current(&upstream_clone.generation, generation, &task_token) {
+                            break;
+                        }
+
+                        if let Some(bytes) = chunker.flush_partial()
+                            && let Err(e) = tx_clone.send(StreamChunk { generation, bytes })
+                        {
+                            tracing::debug!(error = %e, "partial broadcast send failed (no receivers?)");
+                        }
+                    }
                     chunk = stream.next() => {
                         match chunk {
                             Some(Ok(bytes)) => {
-                                let no_subscribers = tx_clone.receiver_count() == 0;
-                                let within_prewarm_keepalive =
-                                    prewarm && tokio::time::Instant::now() < prewarm_deadline;
-                                if no_subscribers && !within_prewarm_keepalive {
-                                    tracing::debug!("No subscribers left for {}, closing passthrough stream", url);
+                                if !task_is_current(&upstream_clone.generation, generation, &task_token) {
                                     break;
                                 }
 
-                                if let Err(e) = tx_clone.send(bytes) {
-                                    tracing::debug!(error = %e, "broadcast send failed (no receivers?)");
+                                for bytes in chunker.push(&bytes) {
+                                    if let Err(e) = tx_clone.send(StreamChunk { generation, bytes }) {
+                                        tracing::debug!(error = %e, "broadcast send failed (no receivers?)");
+                                    }
                                 }
                             }
                             Some(Err(e)) => {
@@ -248,6 +427,17 @@ impl UpstreamManager {
                                 break;
                             }
                             None => {
+                                // Mark this producer as committed to exit before awaiting the
+                                // lifecycle lock, then atomically flush and clear if still current.
+                                task_token.cancel();
+                                upstream_clone
+                                    .finish_passthrough_at_eof(
+                                        &key,
+                                        &mut chunker,
+                                        generation,
+                                        &tx_clone,
+                                    )
+                                    .await;
                                 tracing::debug!("Upstream passthrough stream ended: {}", url);
                                 break;
                             }
@@ -256,7 +446,8 @@ impl UpstreamManager {
                 }
             }
 
-            upstream_clone.clear_if_active(&key).await;
+            task_token.cancel();
+            upstream_clone.clear_task_if_active(&key, generation).await;
             tracing::debug!("Closing passthrough connection to url: {}", url);
         });
 
@@ -267,10 +458,8 @@ impl UpstreamManager {
         &self,
         title: String,
         url: String,
-        key: String,
-        prewarm: bool,
         config: AppConfig,
-        task_token: CancellationToken,
+        task: StreamTask,
     ) -> Result<(), ProxyError> {
         tracing::info!(
             channel = %title,
@@ -385,17 +574,44 @@ impl UpstreamManager {
         let tx_clone = self.sender.clone();
         let upstream_clone = self.clone();
         let read_chunk_bytes = config.transcoded_read_chunk_bytes.max(4096);
+        let StreamTask {
+            key,
+            prewarm,
+            generation,
+            token: task_token,
+        } = task;
 
         tokio::spawn(async move {
             let mut buffer = vec![0u8; read_chunk_bytes];
             let prewarm_deadline = tokio::time::Instant::now()
                 + tokio::time::Duration::from_secs(config.prewarm_keepalive_secs.max(1));
+            let mut idle_checks = tokio::time::interval(PRODUCER_IDLE_GRACE);
+            idle_checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
             loop {
                 tokio::select! {
+                    biased;
                     _ = task_token.cancelled() => {
                         tracing::info!("Transcoded upstream cancelled (channel switch): {}", title);
                         break;
+                    }
+                    _ = idle_checks.tick() => {
+                        let keepalive_elapsed = !prewarm || tokio::time::Instant::now() >= prewarm_deadline;
+                        if keepalive_elapsed
+                            && tx_clone.receiver_count() == 0
+                            && upstream_clone
+                                .retire_after_idle_grace(
+                                    &key,
+                                    generation,
+                                    &task_token,
+                                    &tx_clone,
+                                    tokio::time::sleep(PRODUCER_IDLE_GRACE),
+                                )
+                                .await
+                        {
+                            tracing::debug!("No subscribers left for {}, stopping transcoder", title);
+                            break;
+                        }
                     }
                     read = stdout.read(&mut buffer) => {
                         match read {
@@ -404,15 +620,12 @@ impl UpstreamManager {
                                 break;
                             }
                             Ok(read_bytes) => {
-                                let no_subscribers = tx_clone.receiver_count() == 0;
-                                let within_prewarm_keepalive =
-                                    prewarm && tokio::time::Instant::now() < prewarm_deadline;
-                                if no_subscribers && !within_prewarm_keepalive {
-                                    tracing::debug!("No subscribers left for {}, stopping transcoder", title);
+                                if !task_is_current(&upstream_clone.generation, generation, &task_token) {
                                     break;
                                 }
 
-                                if let Err(e) = tx_clone.send(Bytes::copy_from_slice(&buffer[..read_bytes])) {
+                                let bytes = Bytes::copy_from_slice(&buffer[..read_bytes]);
+                                if let Err(e) = tx_clone.send(StreamChunk { generation, bytes }) {
                                     tracing::debug!(error = %e, "broadcast send failed");
                                 }
                             }
@@ -425,16 +638,48 @@ impl UpstreamManager {
                 }
             }
 
+            task_token.cancel();
             if let Err(e) = child.kill().await {
                 tracing::debug!(error = %e, "failed to kill ffmpeg child");
             }
             let _ = child.wait().await;
 
-            upstream_clone.clear_if_active(&key).await;
+            upstream_clone.clear_task_if_active(&key, generation).await;
             tracing::debug!("Closing transcoded connection to url: {}", url);
         });
 
         Ok(())
+    }
+}
+
+fn downstream_stream(
+    rx: broadcast::Receiver<StreamChunk>,
+    minimum_generation: u64,
+) -> impl tokio_stream::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
+    async_stream::stream! {
+        let mut rx_stream = tokio_stream::wrappers::BroadcastStream::new(rx);
+        let mut accepted_generation = minimum_generation;
+
+        while let Some(item) = rx_stream.next().await {
+            match item {
+                Ok(chunk) if chunk.generation >= accepted_generation => {
+                    accepted_generation = chunk.generation;
+                    yield Ok(chunk.bytes);
+                }
+                Ok(_) => {
+                    // Ignore queued or delayed chunks from every superseded generation,
+                    // including one superseded after this response was attached.
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "broadcast consumer lagged; terminating response");
+                    yield Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("downstream stream lagged: {error}"),
+                    ));
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -447,7 +692,11 @@ pub async fn attach_to_stream(
     ProxyError,
 > {
     tracing::debug!("Attaching to stream at url {}", url);
-    state
+
+    // Subscribe before starting the producer so its first chunk cannot observe zero
+    // receivers. Generation filtering prevents queued previous-channel bytes leaking.
+    let rx = state.upstream_manager.sender.subscribe();
+    let generation = state
         .upstream_manager
         .run(
             title.to_string(),
@@ -456,20 +705,8 @@ pub async fn attach_to_stream(
             state.config.clone(),
         )
         .await?;
-    let rx = state.upstream_manager.sender.clone().subscribe();
 
-    let stream = async_stream::stream! {
-        let mut rx_stream = tokio_stream::wrappers::BroadcastStream::new(rx);
-
-        while let Some(item) = rx_stream.next().await {
-            match item {
-                Ok(bytes) => yield Ok(bytes),
-                Err(_) => tracing::warn!("broadcast consumer lagged or closed"),
-            }
-        }
-    };
-
-    Ok(stream)
+    Ok(downstream_stream(rx, generation))
 }
 
 /*
@@ -491,18 +728,252 @@ pub async fn prewarm(state: &AppState, title: &str) -> Result<(), String> {
         return Ok(());
     }
 
-    // If already streaming this URL/mode, nothing to do
-    if state.upstream_manager.stream_key.read().await.as_deref()
-        == Some(stream_key(&url, mode).as_str())
-    {
-        tracing::debug!(channel = %title, "prewarm skipped: already streaming this channel");
-        return Ok(());
-    }
-
-    tracing::info!(channel = %title, upstream_url = %url, "prewarm starting upstream connection");
+    // run() performs the active-task check under its lifecycle lock. Avoid a
+    // separate key-only check here: idle retirement may already have committed.
+    tracing::info!(channel = %title, upstream_url = %url, "prewarm ensuring upstream connection");
     state
         .upstream_manager
         .run(title.to_string(), url, true, state.config.clone())
         .await
+        .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passthrough_chunker_normalizes_and_aligns_full_chunks() {
+        let target = aligned_passthrough_chunk_bytes(32 * 1024);
+        let input = vec![0x47; target * 2 + 17];
+        let mut chunker = PassthroughChunker::new(32 * 1024);
+        let mut output = Vec::new();
+
+        for fragment in input.chunks(113) {
+            output.extend(chunker.push(fragment));
+        }
+        output.extend(chunker.finish());
+
+        assert_eq!(target, 32_712);
+        assert_eq!(output.len(), 3);
+        assert_eq!(output[0].len(), target);
+        assert_eq!(output[1].len(), target);
+        assert_eq!(output[2].len(), 17);
+        assert_eq!(output[0].len() % MPEG_TS_PACKET_BYTES, 0);
+        assert_eq!(output.concat(), input);
+    }
+
+    #[test]
+    fn partial_flush_emits_complete_packets_and_retains_tail() {
+        let packet_count = 3;
+        let tail_bytes = 17;
+        let input = vec![0x47; MPEG_TS_PACKET_BYTES * packet_count + tail_bytes];
+        let mut chunker = PassthroughChunker::new(32 * 1024);
+
+        assert!(chunker.push(&input).is_empty());
+        let partial = chunker.flush_partial().unwrap();
+
+        assert_eq!(partial.len(), MPEG_TS_PACKET_BYTES * packet_count);
+        assert_eq!(partial.len() % MPEG_TS_PACKET_BYTES, 0);
+        assert_eq!(chunker.flush_partial(), None);
+        assert_eq!(chunker.finish().unwrap().len(), tail_bytes);
+    }
+
+    #[test]
+    fn partial_flush_waits_until_one_complete_packet() {
+        let mut chunker = PassthroughChunker::new(32 * 1024);
+
+        assert!(chunker.push(&[0x47; MPEG_TS_PACKET_BYTES - 1]).is_empty());
+        assert_eq!(chunker.flush_partial(), None);
+        assert!(chunker.push(&[0x47]).is_empty());
+        assert_eq!(chunker.flush_partial().unwrap().len(), MPEG_TS_PACKET_BYTES);
+        assert_eq!(chunker.finish(), None);
+    }
+
+    #[test]
+    fn passthrough_chunk_size_never_falls_below_one_ts_packet() {
+        assert_eq!(aligned_passthrough_chunk_bytes(1), MPEG_TS_PACKET_BYTES);
+        assert_eq!(
+            aligned_passthrough_chunk_bytes(MPEG_TS_PACKET_BYTES + 1),
+            MPEG_TS_PACKET_BYTES
+        );
+    }
+
+    #[tokio::test]
+    async fn downstream_lag_is_an_error_and_terminates_the_stream() {
+        let sender = UpstreamManager::channel(2);
+        let rx = sender.subscribe();
+        for value in 0..3 {
+            sender
+                .send(StreamChunk {
+                    generation: 1,
+                    bytes: Bytes::from(vec![value]),
+                })
+                .unwrap();
+        }
+
+        let mut stream = Box::pin(downstream_stream(rx, 1));
+        let error = stream.next().await.unwrap().unwrap_err();
+
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("lagged"));
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn downstream_generation_filter_is_monotonic() {
+        let sender = UpstreamManager::channel(8);
+        let rx = sender.subscribe();
+        for (generation, bytes) in [
+            (1, Bytes::from_static(b"initially stale")),
+            (2, Bytes::from_static(b"current")),
+            (3, Bytes::from_static(b"newer")),
+            (2, Bytes::from_static(b"delayed old chunk")),
+            (3, Bytes::from_static(b"latest")),
+        ] {
+            sender.send(StreamChunk { generation, bytes }).unwrap();
+        }
+
+        let mut stream = Box::pin(downstream_stream(rx, 2));
+        for expected in [
+            Bytes::from_static(b"current"),
+            Bytes::from_static(b"newer"),
+            Bytes::from_static(b"latest"),
+        ] {
+            assert_eq!(stream.next().await.unwrap().unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_retirement_rechecks_receivers_before_committing() {
+        let sender = UpstreamManager::channel(4);
+        let manager = UpstreamManager::new(sender.clone());
+        let token = CancellationToken::new();
+        let generation = 1;
+        let key = "stream-key";
+        manager.generation.store(generation, Ordering::Release);
+        *manager.stream_key.write().await = Some(key.to_string());
+        *manager.cancel_token.write().await = token.clone();
+
+        assert_eq!(sender.receiver_count(), 0);
+        let (finish_grace, grace_finished) = tokio::sync::oneshot::channel::<()>();
+        let retiring_manager = manager.clone();
+        let retiring_sender = sender.clone();
+        let retiring_token = token.clone();
+        let retirement = tokio::spawn(async move {
+            retiring_manager
+                .retire_after_idle_grace(
+                    key,
+                    generation,
+                    &retiring_token,
+                    &retiring_sender,
+                    async { grace_finished.await.unwrap() },
+                )
+                .await
+        });
+
+        // This models attach_to_stream subscribing before it waits in run().
+        let receiver = sender.subscribe();
+        finish_grace.send(()).unwrap();
+
+        assert!(!retirement.await.unwrap());
+        assert!(!token.is_cancelled());
+        assert_eq!(manager.stream_key.read().await.as_deref(), Some(key));
+        drop(receiver);
+    }
+
+    #[tokio::test]
+    async fn idle_retirement_clears_active_state_before_a_later_attachment() {
+        let sender = UpstreamManager::channel(4);
+        let manager = UpstreamManager::new(sender.clone());
+        let token = CancellationToken::new();
+        let generation = 1;
+        let key = "stream-key";
+        manager.generation.store(generation, Ordering::Release);
+        *manager.stream_key.write().await = Some(key.to_string());
+        *manager.cancel_token.write().await = token.clone();
+
+        let retired = manager
+            .retire_after_idle_grace(key, generation, &token, &sender, std::future::ready(()))
+            .await;
+
+        assert!(retired);
+        assert!(token.is_cancelled());
+        assert!(manager.stream_key.read().await.is_none());
+
+        let _later_receiver = sender.subscribe();
+        assert!(manager.stream_key.read().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn residual_flush_is_fenced_by_a_concurrent_generation_transition() {
+        let sender = UpstreamManager::channel(4);
+        let mut receiver = sender.subscribe();
+        let manager = UpstreamManager::new(sender.clone());
+        let token = CancellationToken::new();
+        let key = "stream-key";
+        manager.generation.store(1, Ordering::Release);
+        *manager.stream_key.write().await = Some(key.to_string());
+        *manager.cancel_token.write().await = token.clone();
+
+        let flushing_manager = manager.clone();
+        let flushing_sender = sender.clone();
+        let lifecycle_guard = manager.lock.lock().await;
+        token.cancel();
+        let flush = tokio::spawn(async move {
+            let mut chunker = PassthroughChunker::new(MPEG_TS_PACKET_BYTES);
+            assert!(chunker.push(b"residual").is_empty());
+            flushing_manager
+                .finish_passthrough_at_eof(key, &mut chunker, 1, &flushing_sender)
+                .await
+        });
+
+        tokio::task::yield_now().await;
+        manager.generation.store(2, Ordering::Release);
+        drop(lifecycle_guard);
+
+        assert!(!flush.await.unwrap());
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn eof_commit_flushes_and_clears_before_releasing_lifecycle_lock() {
+        let sender = UpstreamManager::channel(4);
+        let mut receiver = sender.subscribe();
+        let manager = UpstreamManager::new(sender.clone());
+        let token = CancellationToken::new();
+        let key = "stream-key";
+        manager.generation.store(1, Ordering::Release);
+        *manager.stream_key.write().await = Some(key.to_string());
+        *manager.cancel_token.write().await = token.clone();
+        let mut chunker = PassthroughChunker::new(MPEG_TS_PACKET_BYTES);
+        assert!(chunker.push(b"residual").is_empty());
+
+        token.cancel();
+        assert!(
+            manager
+                .finish_passthrough_at_eof(key, &mut chunker, 1, &sender)
+                .await
+        );
+
+        assert_eq!(receiver.try_recv().unwrap().bytes, b"residual"[..]);
+        assert!(manager.stream_key.read().await.is_none());
+    }
+
+    #[test]
+    fn current_task_guard_rejects_cancellation_and_generation_mismatch() {
+        let current_generation = AtomicU64::new(2);
+        let current_token = CancellationToken::new();
+        assert!(task_is_current(&current_generation, 2, &current_token));
+
+        current_token.cancel();
+        assert!(!task_is_current(&current_generation, 2, &current_token));
+
+        let old_token = CancellationToken::new();
+        assert!(!task_is_current(&current_generation, 1, &old_token));
+    }
 }

@@ -11,7 +11,7 @@ use axum::{
     body::Body,
     extract::{Path, State},
     http::StatusCode,
-    routing::{delete, get, post},
+    routing::{get, post},
 };
 use bytes::Bytes;
 use serde::Serialize;
@@ -36,25 +36,27 @@ pub async fn serve() {
 
     let cors = CorsLayer::permissive(); // TODO(caio): make cors configurable - only allow origin from config
 
-    // TODO (caio): add tracing layer middleware
-    let app = Router::new()
+    // Route-scoped layers apply only to routes already registered, so keep
+    // admin and shared authenticated surfaces in explicit subrouters.
+    let admin_routes = Router::new()
         .route("/", get(load))
         .route("/channel/{title}", get(proxy))
         .route("/prewarm/{title}", post(prewarm_channel))
         .route_layer(middleware::from_fn(move |req, next| {
             let check = auth_layer.clone();
             check.admin_middleware(req, next)
-        }))
+        }));
+    let shared_routes = Router::new()
         .route("/guest", get(guest))
         .route("/guest/playlist", get(guest_playlist))
+        .route("/sync", get(sync_sse).post(sync_update).delete(sync_delete))
         .route_layer(middleware::from_fn(move |req, next| {
             let check = guest_auth_layer.clone();
             check.guest_middleware(req, next)
-        }))
-        // Sync routes - SSE hub for multi-client synchronization
-        .route("/sync", get(sync_sse))
-        .route("/sync", post(sync_update))
-        .route("/sync", delete(sync_delete))
+        }));
+    let app = Router::new()
+        .merge(admin_routes)
+        .merge(shared_routes)
         .with_state(app_state)
         .layer(cors);
 

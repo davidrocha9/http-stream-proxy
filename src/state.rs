@@ -2,11 +2,14 @@ use config::{Config, Environment, File};
 use dashmap::DashMap;
 use m3u_parser::Info;
 use serde::Deserialize;
-use std::sync::Arc;
-use tokio::sync::{RwLock, broadcast};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, atomic::AtomicU64},
+};
+use tokio::sync::{Mutex, RwLock, broadcast};
 
 use crate::proxy::UpstreamManager;
-use crate::sync::SyncState;
+use crate::sync::{ActivityEvent, PresenceEntry, SyncSnapshot, SyncState};
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct AppConfig {
@@ -37,6 +40,10 @@ pub struct AppConfig {
     pub ffmpeg_video_bufsize_kbps: u32,
     #[serde(default = "default_stream_broadcast_capacity")]
     pub stream_broadcast_capacity: usize,
+    #[serde(default = "default_passthrough_chunk_bytes")]
+    pub passthrough_chunk_bytes: usize,
+    #[serde(default = "default_passthrough_partial_flush_ms")]
+    pub passthrough_partial_flush_ms: u64,
     #[serde(default = "default_transcoded_read_chunk_bytes")]
     pub transcoded_read_chunk_bytes: usize,
     #[serde(default = "default_prewarm_keepalive_secs")]
@@ -116,6 +123,14 @@ fn default_stream_broadcast_capacity() -> usize {
     512
 }
 
+fn default_passthrough_chunk_bytes() -> usize {
+    32 * 1024
+}
+
+fn default_passthrough_partial_flush_ms() -> u64 {
+    100
+}
+
 fn default_transcoded_read_chunk_bytes() -> usize {
     32 * 1024
 }
@@ -153,7 +168,12 @@ pub struct AppState {
     pub channel_order: Arc<Vec<String>>, // preserves original playlist order
     pub upstream_manager: UpstreamManager,
 
-    // Sync state for SSE broadcast to all clients
+    // Playback, presence, and activity shared through the SSE hub
     pub sync_state: Arc<RwLock<SyncState>>,
-    pub sync_tx: broadcast::Sender<SyncState>,
+    pub viewers: Arc<RwLock<HashMap<String, PresenceEntry>>>,
+    pub activity: Arc<RwLock<VecDeque<ActivityEvent>>>,
+    pub sync_revision: Arc<AtomicU64>,
+    pub sync_mutation_lock: Arc<Mutex<()>>,
+    pub sync_publish_lock: Arc<Mutex<()>>,
+    pub sync_tx: broadcast::Sender<SyncSnapshot>,
 }

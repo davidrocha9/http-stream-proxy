@@ -14,9 +14,9 @@
   // will be proxied through ffmpeg with AAC audio for browser compatibility.
   "transcode_full_hd_audio_to_aac": true,
 
-  // If true, Full HD channels will also have video re-encoded to clean H264.
-  // This is heavier but fixes decoder issues in browser/WebView players.
-  "transcode_full_hd_video_to_h264": true,
+  // Opt in only when a source codec cannot play directly. Software video
+  // re-encoding can saturate a Raspberry Pi and cause stream stalls.
+  "transcode_full_hd_video_to_h264": false,
 
   // ffmpeg binary path (must exist in PATH or absolute path)
   "ffmpeg_path": "ffmpeg",
@@ -30,7 +30,7 @@
 
   // Encoder for Full HD video re-encode:
   // - "libx264" (software)
-  // - "h264_v4l2m2m" (Raspberry Pi hardware encoder, if available)
+  // - "h264_v4l2m2m" (hardware encoder, only if supported by the host)
   "ffmpeg_video_encoder": "libx264",
 
   // Limit CPU/latency usage for transcoding
@@ -39,8 +39,13 @@
   "ffmpeg_video_maxrate_kbps": 4500,
   "ffmpeg_video_bufsize_kbps": 2250,
 
-  // Broadcast / buffering behavior
+  // Broadcast / buffering behavior. Passthrough chunks are rounded down to an
+  // MPEG-TS packet multiple (188 bytes), so 32768 produces 32712-byte chunks.
+  // A partial batch is flushed at least every 100ms when it contains complete
+  // MPEG-TS packets; an incomplete packet tail is retained until more data or EOF.
   "stream_broadcast_capacity": 512,
+  "passthrough_chunk_bytes": 32768,
+  "passthrough_partial_flush_ms": 100,
   "transcoded_read_chunk_bytes": 32768,
 
   // Prewarm tuning
