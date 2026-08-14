@@ -97,3 +97,38 @@ pub fn serialize_guest_playlist(host: &str) -> Result<bytes::Bytes, Error> {
 
     Ok(Bytes::from(out))
 }
+
+/*
+ * Rewrite an arbitrary playlist so every channel streams through the proxy.
+ * Used by "Just me": the frontend pastes an IPTV link, the proxy fetches it
+ * server-side (no CORS), and channel URLs become `/stream?url=...&title=...`.
+ */
+pub fn serialize_custom_playlist(channels: &[m3u_parser::Info], host: &str) -> Result<bytes::Bytes, Error> {
+    let mut out = String::with_capacity(channels.len() * 200);
+    out.push_str("#EXTM3U\n");
+
+    for info in channels {
+        // EXTINF line
+        out.push_str("#EXTINF:-1 ");
+
+        out.push_str(&format!(
+            r#"tvg-id="{}" tvg-name="{}" tvg-logo="{}" group-title="{}",{}"#,
+            info.tvg.id, info.tvg.name, info.logo, info.category, info.title,
+        ));
+
+        out.push('\n');
+
+        // Proxied URL - use the requesting host so it works via Tailscale or any hostname
+        let proxied_url = format!(
+            "http://{}/stream?url={}&title={}",
+            host,
+            encode(&info.url),
+            encode(&info.title),
+        );
+
+        out.push_str(&proxied_url);
+        out.push('\n');
+    }
+
+    Ok(Bytes::from(out))
+}

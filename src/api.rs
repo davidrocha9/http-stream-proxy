@@ -1,6 +1,6 @@
 use crate::auth::EmailCheck;
 use crate::error::{ProxyError, UpstreamFetchError};
-use crate::playlist::{load_playlist, serialize_guest_playlist, serialize_playlist};
+use crate::playlist::{load_playlist, serialize_custom_playlist, serialize_guest_playlist, serialize_playlist};
 use crate::proxy::{attach_to_stream, prewarm as prewarm_upstream};
 use crate::state::AppState;
 use crate::sync::{sync_delete, sync_sse, sync_update};
@@ -9,12 +9,13 @@ use axum::middleware;
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     routing::{get, post},
 };
 use bytes::Bytes;
-use serde::Serialize;
+use m3u_parser::M3uParser;
+use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use tower_http::cors::CorsLayer;
 
@@ -49,6 +50,8 @@ pub async fn serve() {
     let shared_routes = Router::new()
         .route("/guest", get(guest))
         .route("/guest/playlist", get(guest_playlist))
+        .route("/playlist", get(custom_playlist))
+        .route("/stream", get(stream_any))
         .route("/sync", get(sync_sse).post(sync_update).delete(sync_delete))
         .route_layer(middleware::from_fn(move |req, next| {
             let check = guest_auth_layer.clone();
@@ -181,4 +184,73 @@ async fn prewarm_channel(
         success: true,
         message: format!("Stream prewarmed: {}", title),
     }))
+}
+
+#[derive(Deserialize)]
+struct CustomPlaylistParams {
+    url: String,
+}
+
+/*
+ * Fetch an arbitrary M3U playlist server-side and rewrite every channel URL to
+ * point at the proxy's generic `/stream` endpoint. This powers "Just me" mode:
+ * the pasted IPTV link is never fetched directly from the browser, so CORS
+ * restrictions and the need for a public reachable provider are both avoided.
+ */
+async fn custom_playlist(
+    Query(params): Query<CustomPlaylistParams>,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response<Body>, StatusCode> {
+    let host = headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("localhost:{}", state.config.port));
+
+    let mut playlist = M3uParser::new(None);
+    playlist.parse_m3u(&params.url, false, false).await;
+
+    let channels = playlist.get_vector();
+    if channels.is_empty() {
+        tracing::warn!(url = %params.url, "custom playlist returned no channels");
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+
+    let body = serialize_custom_playlist(&channels, &host).unwrap();
+
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "application/octet-stream")
+        .header("Cache-Control", "no-cache")
+        .body(Body::from(body))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?)
+}
+
+#[derive(Deserialize)]
+struct StreamAnyParams {
+    url: String,
+    title: String,
+}
+
+/*
+ * Generic stream proxy: relays any upstream URL through the shared
+ * UpstreamManager, applying the same passthrough/transcode logic used by
+ * `/channel/{title}`. Channel URLs produced by `serialize_custom_playlist`
+ * target this endpoint.
+ */
+async fn stream_any(
+    Query(params): Query<StreamAnyParams>,
+    State(state): State<AppState>,
+) -> Result<Response<Body>, ProxyError> {
+    let stream = attach_to_stream(&state, &params.title, &params.url).await?;
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "video/mp2t")
+        .header("Access-Control-Allow-Origin", "*")
+        .body(Body::from_stream(stream))
+        .map_err(|_| ProxyError::DownstreamSend {
+            source: broadcast::error::SendError(Bytes::new()),
+        })
 }
