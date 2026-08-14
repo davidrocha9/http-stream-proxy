@@ -3,3 +3,4 @@ proxy.json5
 *.log
 *.raw
 *.json
+.DS_Store
