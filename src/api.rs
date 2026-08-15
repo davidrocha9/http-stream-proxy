@@ -51,6 +51,7 @@ pub async fn serve() {
         .route("/guest", get(guest))
         .route("/guest/playlist", get(guest_playlist))
         .route("/playlist", get(custom_playlist))
+        .route("/epg", get(epg))
         .route("/stream", get(stream_any))
         .route("/sync", get(sync_sse).post(sync_update).delete(sync_delete))
         .route_layer(middleware::from_fn(move |req, next| {
@@ -225,6 +226,38 @@ async fn custom_playlist(
         .header("Cache-Control", "no-cache")
         .body(Body::from(body))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?)
+}
+
+#[derive(Deserialize)]
+struct EpgParams {
+    url: String,
+}
+
+/// Fetch an XMLTV/JSON guide server-side so a provider's missing CORS headers
+/// do not prevent Just Me users from loading an optional EPG source.
+async fn epg(Query(params): Query<EpgParams>) -> Result<Response<Body>, StatusCode> {
+    let upstream = reqwest::get(&params.url)
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+
+    if !upstream.status().is_success() {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+
+    let content_type = upstream
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("application/xml")
+        .to_owned();
+    let body = upstream.bytes().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", content_type)
+        .header("Cache-Control", "no-cache")
+        .body(Body::from(body))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 #[derive(Deserialize)]
