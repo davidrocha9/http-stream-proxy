@@ -1,11 +1,12 @@
 use crate::error::ProxyError;
 use crate::state::{AppConfig, AppState};
+use crate::sync::SyncState;
 use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
 use std::future::Future;
 use std::process::Stdio;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -57,6 +58,8 @@ fn stream_key(url: &str, mode: TranscodeMode) -> String {
 
 const MPEG_TS_PACKET_BYTES: usize = 188;
 const PRODUCER_IDLE_GRACE: Duration = Duration::from_millis(250);
+/// A preview holds the lifecycle lock while connecting, so it gives up early.
+const PREVIEW_START_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn aligned_passthrough_chunk_bytes(configured: usize) -> usize {
     configured.max(MPEG_TS_PACKET_BYTES) / MPEG_TS_PACKET_BYTES * MPEG_TS_PACKET_BYTES
@@ -116,6 +119,22 @@ fn task_is_current(
     !token.is_cancelled() && current_generation.load(Ordering::Acquire) == generation
 }
 
+/// Counts playback requests waiting for the lifecycle lock.
+struct PlayWaiting(Arc<AtomicUsize>);
+
+impl PlayWaiting {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count.clone())
+    }
+}
+
+impl Drop for PlayWaiting {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 #[derive(Clone)]
 pub struct UpstreamManager {
     pub stream_url: Arc<RwLock<Option<String>>>,
@@ -149,6 +168,15 @@ pub struct UpstreamManager {
 
     // Tags chunks so newly attached receivers can reject bytes from the prior channel.
     generation: Arc<AtomicU64>,
+
+    // The active stream only exists for a browse preview: playback may replace it.
+    previewing: Arc<AtomicBool>,
+
+    // Lets playback interrupt a preview that is still connecting. A preview
+    // stores its token and then checks `play_waiting`; playback counts itself
+    // and then cancels the token, so one of them always sees the other.
+    play_waiting: Arc<AtomicUsize>,
+    preview_start: Arc<Mutex<CancellationToken>>,
 }
 
 impl UpstreamManager {
@@ -166,6 +194,9 @@ impl UpstreamManager {
             cancel_token: Arc::new(RwLock::new(CancellationToken::new())),
             stream_key: Arc::new(RwLock::new(None)),
             generation: Arc::new(AtomicU64::new(0)),
+            previewing: Arc::new(AtomicBool::new(false)),
+            play_waiting: Arc::new(AtomicUsize::new(0)),
+            preview_start: Arc::new(Mutex::new(CancellationToken::new())),
         }
     }
 
@@ -250,6 +281,10 @@ impl UpstreamManager {
         true
     }
 
+    pub fn is_previewing(&self) -> bool {
+        self.previewing.load(Ordering::Acquire)
+    }
+
     // Cancel any active upstream connection
     async fn cancel_active(&self) {
         let token = self.cancel_token.read().await;
@@ -262,8 +297,107 @@ impl UpstreamManager {
         url: String,
         prewarm: bool,
         config: AppConfig,
+        abandoned: CancellationToken,
     ) -> Result<u64, ProxyError> {
-        let _guard = self.lock.lock().await;
+        let waiting = PlayWaiting::new(&self.play_waiting);
+        self.preview_start.lock().unwrap().cancel();
+        let _guard = tokio::select! {
+            biased;
+            _ = abandoned.cancelled() => return Err(ProxyError::Superseded),
+            guard = self.lock.lock() => guard,
+        };
+        drop(waiting);
+        self.previewing.store(false, Ordering::Release);
+        self.start_unless(title, url, prewarm, config, abandoned.cancelled())
+            .await
+    }
+
+    /// Start a browse preview, or refuse. Never interrupts playback, whether
+    /// shared through sync or requested directly, nor another viewer's preview.
+    async fn run_preview(
+        &self,
+        title: String,
+        url: String,
+        config: AppConfig,
+        sync_state: &RwLock<SyncState>,
+        abandoned: CancellationToken,
+    ) -> Result<(broadcast::Receiver<StreamChunk>, u64), ProxyError> {
+        let _guard = tokio::select! {
+            biased;
+            _ = abandoned.cancelled() => return Err(ProxyError::Superseded),
+            guard = self.lock.lock() => guard,
+        };
+        let interrupted = CancellationToken::new();
+        *self.preview_start.lock().unwrap() = interrupted.clone();
+        if self.play_waiting.load(Ordering::SeqCst) > 0
+            || sync_state.read().await.active_channel_url.is_some()
+        {
+            return Err(ProxyError::PreviewBusy);
+        }
+
+        let key = stream_key(&url, transcode_mode_for_channel(&config, &title));
+        let active_key = self.stream_key.read().await.clone();
+        let active = active_key.is_some() && !self.cancel_token.read().await.is_cancelled();
+        let joins = active && active_key.as_deref() == Some(key.as_str());
+        if active
+            && !joins
+            && (!self.previewing.load(Ordering::Acquire) || self.sender.receiver_count() > 0)
+        {
+            return Err(ProxyError::PreviewBusy);
+        }
+        if !joins {
+            self.previewing.store(true, Ordering::Release);
+        }
+
+        // Subscribed only now: an earlier receiver would count as a viewer above.
+        let rx = self.sender.subscribe();
+        let stop = async {
+            tokio::select! {
+                _ = interrupted.cancelled() => {}
+                _ = abandoned.cancelled() => {}
+                _ = tokio::time::sleep(PREVIEW_START_TIMEOUT) => {}
+            }
+        };
+        let generation = self.start_unless(title, url, false, config, stop).await?;
+        Ok((rx, generation))
+    }
+
+    /// Start under the lifecycle lock. Stopping midway leaves nothing active, so
+    /// a later request for the same channel never joins a producer that isn't there.
+    async fn start_unless(
+        &self,
+        title: String,
+        url: String,
+        prewarm: bool,
+        config: AppConfig,
+        stop: impl Future<Output = ()> + Send,
+    ) -> Result<u64, ProxyError> {
+        let key = stream_key(&url, transcode_mode_for_channel(&config, &title));
+        let before = self.generation.load(Ordering::Acquire);
+        tokio::select! {
+            biased;
+            _ = stop => {
+                // Unchanged means nothing was started: whatever is active belongs
+                // to somebody else.
+                let generation = self.generation.load(Ordering::Acquire);
+                if generation != before {
+                    self.cancel_active().await;
+                    self.clear_if_active(&key, generation).await;
+                }
+                Err(ProxyError::Superseded)
+            }
+            result = self.start_locked(title, url, prewarm, config) => result,
+        }
+    }
+
+    // The caller must hold `lock`.
+    async fn start_locked(
+        &self,
+        title: String,
+        url: String,
+        prewarm: bool,
+        config: AppConfig,
+    ) -> Result<u64, ProxyError> {
         let mode = transcode_mode_for_channel(&config, &title);
         let key = stream_key(&url, mode);
 
@@ -696,17 +830,61 @@ pub async fn attach_to_stream(
     // Subscribe before starting the producer so its first chunk cannot observe zero
     // receivers. Generation filtering prevents queued previous-channel bytes leaking.
     let rx = state.upstream_manager.sender.subscribe();
-    let generation = state
-        .upstream_manager
-        .run(
-            title.to_string(),
-            url.to_string(),
-            false,
-            state.config.clone(),
-        )
-        .await?;
+    let abandoned = CancellationToken::new();
+    let _abandon_on_drop = abandoned.clone().drop_guard();
+    let manager = state.upstream_manager.clone();
+    let (title, url, config) = (title.to_string(), url.to_string(), state.config.clone());
+
+    // Runs on its own task: a client that hangs up drops this request, and the
+    // start must still get to clean up after itself.
+    let generation =
+        tokio::spawn(async move { manager.run(title, url, false, config, abandoned).await })
+            .await
+            .map_err(|_| ProxyError::Superseded)??;
 
     Ok(downstream_stream(rx, generation))
+}
+
+/// Attach a browse preview. Unlike playback it ends when the channel changes.
+pub async fn attach_to_preview(
+    state: &AppState,
+    title: &str,
+    url: &str,
+) -> Result<
+    impl tokio_stream::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
+    ProxyError,
+> {
+    let abandoned = CancellationToken::new();
+    let _abandon_on_drop = abandoned.clone().drop_guard();
+    let manager = state.upstream_manager.clone();
+    let sync_state = state.sync_state.clone();
+    let (title, url, config) = (title.to_string(), url.to_string(), state.config.clone());
+
+    let (rx, generation) = tokio::spawn(async move {
+        manager
+            .run_preview(title, url, config, &sync_state, abandoned)
+            .await
+    })
+    .await
+    .map_err(|_| ProxyError::Superseded)??;
+
+    Ok(preview_stream(rx, generation))
+}
+
+fn preview_stream(
+    mut rx: broadcast::Receiver<StreamChunk>,
+    generation: u64,
+) -> impl tokio_stream::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
+    async_stream::stream! {
+        // Falling behind also ends a preview: it is only worth watching live.
+        while let Ok(chunk) = rx.recv().await {
+            match chunk.generation.cmp(&generation) {
+                std::cmp::Ordering::Less => continue,
+                std::cmp::Ordering::Equal => yield Ok(chunk.bytes),
+                std::cmp::Ordering::Greater => break,
+            }
+        }
+    }
 }
 
 /*
@@ -733,7 +911,13 @@ pub async fn prewarm(state: &AppState, title: &str) -> Result<(), String> {
     tracing::info!(channel = %title, upstream_url = %url, "prewarm ensuring upstream connection");
     state
         .upstream_manager
-        .run(title.to_string(), url, true, state.config.clone())
+        .run(
+            title.to_string(),
+            url,
+            true,
+            state.config.clone(),
+            CancellationToken::new(),
+        )
         .await
         .map(|_| ())
         .map_err(|e| e.to_string())
@@ -975,5 +1159,155 @@ mod tests {
 
         let old_token = CancellationToken::new();
         assert!(!task_is_current(&current_generation, 1, &old_token));
+    }
+
+    mod preview {
+        use super::*;
+        use tokio::io::AsyncWriteExt;
+
+        /// A provider that streams forever, or accepts and never answers.
+        async fn provider(answers: bool) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut request = [0u8; 1024];
+                        let _ = socket.read(&mut request).await;
+                        if !answers {
+                            std::future::pending::<()>().await;
+                        }
+                        let _ = socket.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await;
+                        while socket.write_all(&[0x47; 1880]).await.is_ok() {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    });
+                }
+            });
+            url
+        }
+
+        fn config() -> AppConfig {
+            config::Config::builder()
+                .set_override("upstream_m3u_url", "")
+                .unwrap()
+                .build()
+                .unwrap()
+                .try_deserialize()
+                .unwrap()
+        }
+
+        fn manager() -> UpstreamManager {
+            UpstreamManager::new(UpstreamManager::channel(64))
+        }
+
+        async fn preview(
+            manager: &UpstreamManager,
+            url: &str,
+            sync: &RwLock<SyncState>,
+        ) -> Result<(broadcast::Receiver<StreamChunk>, u64), ProxyError> {
+            manager
+                .run_preview("p".into(), url.into(), config(), sync, CancellationToken::new())
+                .await
+        }
+
+        async fn play(manager: &UpstreamManager, url: &str) -> Result<u64, ProxyError> {
+            manager
+                .run("c".into(), url.into(), false, config(), CancellationToken::new())
+                .await
+        }
+
+        #[tokio::test]
+        async fn refused_while_a_shared_channel_is_active() {
+            let sync = RwLock::new(SyncState {
+                active_channel_url: Some("x".into()),
+                ..SyncState::default()
+            });
+            let result = preview(&manager(), &provider(true).await, &sync).await;
+            assert!(matches!(result, Err(ProxyError::PreviewBusy)));
+        }
+
+        #[tokio::test]
+        async fn never_replaces_playback_or_another_viewers_preview() {
+            let manager = manager();
+            let sync = RwLock::new(SyncState::default());
+            let (a, b) = (provider(true).await, provider(true).await);
+
+            let first = preview(&manager, &a, &sync).await.unwrap();
+            assert!(matches!(preview(&manager, &b, &sync).await, Err(ProxyError::PreviewBusy)));
+            // The same channel can be shared; once nobody watches it can be replaced.
+            drop(preview(&manager, &a, &sync).await.unwrap());
+            drop(first);
+            drop(preview(&manager, &b, &sync).await.unwrap());
+
+            play(&manager, &a).await.unwrap();
+            assert!(!manager.is_previewing());
+            assert!(matches!(preview(&manager, &b, &sync).await, Err(ProxyError::PreviewBusy)));
+        }
+
+        #[tokio::test]
+        async fn ends_when_playback_takes_over() {
+            let manager = manager();
+            let sync = RwLock::new(SyncState::default());
+            let (rx, generation) = preview(&manager, &provider(true).await, &sync).await.unwrap();
+            let mut stream = Box::pin(preview_stream(rx, generation));
+            assert!(stream.next().await.is_some());
+
+            play(&manager, &provider(true).await).await.unwrap();
+            let ended = async { while stream.next().await.is_some() {} };
+            tokio::time::timeout(Duration::from_secs(2), ended).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_connecting_preview_never_delays_playback() {
+            let manager = manager();
+            let dead = provider(false).await;
+            let background = manager.clone();
+            let connecting = tokio::spawn(async move {
+                preview(&background, &dead, &RwLock::new(SyncState::default())).await
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            let live = provider(true).await;
+            tokio::time::timeout(Duration::from_secs(1), play(&manager, &live))
+                .await
+                .expect("playback waited for the preview")
+                .unwrap();
+            assert!(matches!(connecting.await.unwrap(), Err(ProxyError::Superseded)));
+        }
+
+        #[tokio::test]
+        async fn abandoning_a_join_leaves_the_stream_to_its_viewers() {
+            let manager = manager();
+            let url = provider(true).await;
+            let _viewer = manager.sender.subscribe();
+            play(&manager, &url).await.unwrap();
+
+            let abandoned = CancellationToken::new();
+            abandoned.cancel();
+            let result = manager
+                .start_unless("c".into(), url, false, config(), abandoned.cancelled())
+                .await;
+            assert!(matches!(result, Err(ProxyError::Superseded)));
+            assert!(!manager.cancel_token.read().await.is_cancelled());
+            assert!(manager.stream_key.read().await.is_some());
+        }
+
+        #[tokio::test]
+        async fn an_abandoned_start_leaves_nothing_active() {
+            let manager = manager();
+            let dead = provider(false).await;
+            let abandoned = CancellationToken::new();
+            let (background, token) = (manager.clone(), abandoned.clone());
+            let starting = tokio::spawn(async move {
+                background.run("c".into(), dead, false, config(), token).await
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(manager.stream_key.read().await.is_some());
+
+            abandoned.cancel();
+            assert!(matches!(starting.await.unwrap(), Err(ProxyError::Superseded)));
+            assert!(manager.stream_key.read().await.is_none());
+        }
     }
 }

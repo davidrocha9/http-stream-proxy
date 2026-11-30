@@ -35,6 +35,12 @@ pub enum ProxyError {
 
     #[error("no active stream")]
     GuestError,
+
+    #[error("preview refused: the upstream connection is in use")]
+    PreviewBusy,
+
+    #[error("request abandoned or superseded before the stream started")]
+    Superseded,
 }
 
 impl ProxyError {
@@ -46,6 +52,7 @@ impl ProxyError {
             ProxyError::TranscoderStart { .. } => StatusCode::BAD_GATEWAY,
             ProxyError::DownstreamSend { .. } => StatusCode::INTERNAL_SERVER_ERROR,
             ProxyError::GuestError => StatusCode::NOT_FOUND,
+            ProxyError::PreviewBusy | ProxyError::Superseded => StatusCode::CONFLICT,
         }
     }
 }
@@ -54,7 +61,12 @@ impl IntoResponse for ProxyError {
     fn into_response(self) -> axum::response::Response {
         let status = self.status_code();
 
-        tracing::error!(error = %self);
+        // Refusing a preview is routine while somebody watches.
+        if status == StatusCode::CONFLICT {
+            tracing::debug!(reason = %self);
+        } else {
+            tracing::error!(error = %self);
+        }
 
         status.into_response()
     }

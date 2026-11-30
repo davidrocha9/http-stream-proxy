@@ -1,7 +1,7 @@
 use crate::auth::EmailCheck;
 use crate::error::{ProxyError, UpstreamFetchError};
 use crate::playlist::{load_playlist, serialize_custom_playlist, serialize_guest_playlist, serialize_playlist};
-use crate::proxy::{attach_to_stream, prewarm as prewarm_upstream};
+use crate::proxy::{attach_to_preview, attach_to_stream, prewarm as prewarm_upstream};
 use crate::state::AppState;
 use crate::sync::{sync_delete, sync_sse, sync_update};
 use axum::http::{HeaderMap, Response};
@@ -100,8 +100,15 @@ async fn load(
         })?)
 }
 
+#[derive(Deserialize)]
+struct ChannelParams {
+    /// Set by browse previews, which must never interrupt anyone.
+    preview: Option<String>,
+}
+
 async fn proxy(
     Path(title): Path<String>,
+    Query(params): Query<ChannelParams>,
     State(state): State<AppState>,
 ) -> Result<Response<Body>, ProxyError> {
     // get the actual upstream URL from the proxied one
@@ -114,13 +121,17 @@ async fn proxy(
         .url
         .clone();
 
-    let stream = attach_to_stream(&state, &title, &url).await?;
+    let body = if params.preview.is_some() {
+        Body::from_stream(attach_to_preview(&state, &title, &url).await?)
+    } else {
+        Body::from_stream(attach_to_stream(&state, &title, &url).await?)
+    };
 
     Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", "video/mp2t")
         .header("Access-Control-Allow-Origin", "*")
-        .body(Body::from_stream(stream))
+        .body(body)
         .map_err(|_| ProxyError::DownstreamSend {
             source: broadcast::error::SendError(Bytes::new()),
         })
@@ -131,6 +142,10 @@ async fn proxy(
  * i.e.: the admin controls which streams get initiated, and allows guests to attach to it
  */
 pub async fn guest(State(state): State<AppState>) -> Result<Response<Body>, ProxyError> {
+    // Somebody browsing is not somebody watching.
+    if state.upstream_manager.is_previewing() {
+        return Err(ProxyError::GuestError);
+    }
     let active_title = state.upstream_manager.stream_title.read().await.clone();
     let stream = match (
         active_title.as_deref(),
