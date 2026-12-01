@@ -16,7 +16,12 @@ use axum::{
 use bytes::Bytes;
 use m3u_parser::M3uParser;
 use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast;
+use socket2::{Domain, Protocol, Socket, Type};
+use std::{
+    io,
+    net::{Ipv6Addr, SocketAddrV6},
+};
+use tokio::{net::TcpListener, sync::broadcast};
 use tower_http::cors::CorsLayer;
 
 #[derive(Serialize)]
@@ -64,12 +69,41 @@ pub async fn serve() {
         .with_state(app_state)
         .layer(cors);
 
-    let listener =
-        tokio::net::TcpListener::bind(format!("0.0.0.0:{}", app_state_clone.config.port))
-            .await
-            .unwrap();
+    let listener = bind_listener(app_state_clone.config.port).unwrap();
     println!("Starting to listen in port {}", app_state_clone.config.port);
     axum::serve(listener, app).await.unwrap();
+}
+
+fn bind_listener(port: u16) -> io::Result<TcpListener> {
+    let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+    // Tailscale advertises both addresses. Accept IPv4 even if the OS defaults to IPv6-only sockets.
+    socket.set_only_v6(false)?;
+    #[cfg(unix)]
+    socket.set_reuse_address(true)?;
+    socket.bind(&SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, port, 0, 0).into())?;
+    socket.listen(1024)?;
+    socket.set_nonblocking(true)?;
+    TcpListener::from_std(socket.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bind_listener;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use tokio::net::TcpStream;
+
+    #[tokio::test]
+    async fn proxy_listens_on_ipv4_and_ipv6() {
+        let listener = bind_listener(0).unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            .await
+            .expect("connect over IPv4");
+        TcpStream::connect((Ipv6Addr::LOCALHOST, port))
+            .await
+            .expect("connect over IPv6");
+    }
 }
 
 /*
