@@ -506,6 +506,7 @@ impl UpstreamManager {
             );
             partial_flushes.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut chunker = PassthroughChunker::new(configured_chunk_bytes);
+            let mut first_batch_pending = !prewarm;
 
             loop {
                 tokio::select! {
@@ -550,7 +551,16 @@ impl UpstreamManager {
                                     break;
                                 }
 
-                                for bytes in chunker.push(&bytes) {
+                                let mut chunks = chunker.push(&bytes);
+                                if first_batch_pending && chunks.is_empty() {
+                                    // Send the first complete packets before the periodic flush.
+                                    chunks.extend(chunker.flush_partial());
+                                }
+                                if !chunks.is_empty() {
+                                    first_batch_pending = false;
+                                }
+
+                                for bytes in chunks {
                                     if let Err(e) = tx_clone.send(StreamChunk { generation, bytes }) {
                                         tracing::debug!(error = %e, "broadcast send failed (no receivers?)");
                                     }

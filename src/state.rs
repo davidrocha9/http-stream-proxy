@@ -164,7 +164,7 @@ fn default_env() -> String {
 #[derive(Clone)]
 pub struct AppState {
     pub config: AppConfig,
-    pub channels: DashMap<String, Info>, // title -> Stream info
+    pub channels: Arc<DashMap<String, Info>>, // title -> Stream info
     pub channel_order: Arc<Vec<String>>, // preserves original playlist order
     pub upstream_manager: UpstreamManager,
 

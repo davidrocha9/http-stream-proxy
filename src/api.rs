@@ -10,7 +10,7 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{StatusCode, header},
     routing::{get, post},
 };
 use bytes::Bytes;
@@ -299,13 +299,16 @@ async fn epg(Query(params): Query<EpgParams>) -> Result<Response<Body>, StatusCo
         .and_then(|value| value.to_str().ok())
         .unwrap_or("application/xml")
         .to_owned();
-    let body = upstream.bytes().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
-
-    Response::builder()
+    let mut response = Response::builder()
         .status(StatusCode::OK)
-        .header("Content-Type", content_type)
-        .header("Cache-Control", "no-cache")
-        .body(Body::from(body))
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CACHE_CONTROL, "no-cache");
+    if let Some(content_length) = upstream.content_length() {
+        response = response.header(header::CONTENT_LENGTH, content_length);
+    }
+
+    response
+        .body(Body::from_stream(upstream.bytes_stream()))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 

@@ -34,7 +34,7 @@ pub async fn load_playlist() -> AppState {
 
     let app_state = AppState {
         config,
-        channels,
+        channels: Arc::new(channels),
         channel_order: Arc::new(channel_order),
         upstream_manager: UpstreamManager::new(sender),
         sync_state: Arc::new(RwLock::new(SyncState::default())),
